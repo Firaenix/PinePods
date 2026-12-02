@@ -1,0 +1,54 @@
+# Fork-only: builds the fork/tip integration branch (upstream main + pending PR branches) into
+# ghcr.io/firaenix/pinepods, which the Firaenix dotfiles pin by digest.
+name: Fork image (fork/tip)
+
+on:
+  push:
+    branches: [fork/tip]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-image
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: vars
+        run: echo "short_sha=${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: PINEPODS_VERSION=fork-${{ steps.vars.outputs.short_sha }}
+          tags: |
+            ghcr.io/firaenix/pinepods:fork-tip
+            ghcr.io/firaenix/pinepods:fork-${{ steps.vars.outputs.short_sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Digest
+        run: |
+          echo "ghcr.io/firaenix/pinepods@${{ steps.build.outputs.digest }}" | tee -a "$GITHUB_STEP_SUMMARY"
