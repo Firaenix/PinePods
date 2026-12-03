@@ -864,9 +864,10 @@ enum EpisodeTab {
 
 /// Build the internal `Transcript` entry that renders a stored AI transcript through the same
 /// pipeline as feed transcripts (the backend resolves this URL to SRT).
-fn ai_transcript_entry(episode_id: i32) -> Transcript {
+fn ai_transcript_entry(episode_id: i32, is_youtube: bool) -> Transcript {
+    let kind = if is_youtube { "youtube/" } else { "" };
     Transcript {
-        url: format!("pinepods-internal://transcript/{}", episode_id),
+        url: format!("pinepods-internal://transcript/{}{}", kind, episode_id),
         mime_type: "application/srt".to_string(),
         language: Some("AI".to_string()),
         rel: Some("ai".to_string()),
@@ -880,6 +881,7 @@ fn spawn_transcribe(
     api_key: Option<String>,
     user_id: i32,
     episode_id: i32,
+    is_youtube: bool,
     submitting: UseStateHandle<bool>,
     transcript: UseStateHandle<Option<StoredTranscript>>,
     started_msg: String,
@@ -889,7 +891,7 @@ fn spawn_transcribe(
     let force = transcript.as_ref().is_some_and(|t| t.status == "complete");
     submitting.set(true);
     wasm_bindgen_futures::spawn_local(async move {
-        match call_transcribe_episode(&server_name, &api_key, episode_id, user_id, force).await {
+        match call_transcribe_episode(&server_name, &api_key, episode_id, user_id, force, is_youtube).await {
             Ok(_) => {
                 Dispatch::<NotificationState>::global()
                     .reduce_mut(|s| s.info_message = Some(started_msg));
@@ -914,6 +916,8 @@ fn spawn_transcribe(
 #[derive(Properties, PartialEq)]
 pub struct TranscriptTabProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     /// Feed (built-in) transcripts for the episode, if any.
     pub feed_transcripts: Vec<Transcript>,
     pub server_name: String,
@@ -952,17 +956,20 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
     let selected = use_state(|| Option::<usize>::None);
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
+    let is_youtube = props.is_youtube;
 
     // Load any stored AI transcript for this episode.
     {
         let ai_transcript = ai_transcript.clone();
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id), move |(episode_id, is_youtube, user_id)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key = Some(api_key);
+                    let res = call_get_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube);
+                    if let Ok(t) = res.await {
                         ai_transcript.set(t);
                     }
                 });
@@ -982,11 +989,13 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
         let refresh = *ad_refresh;
-        use_effect_with((episode_id, user_id, refresh), move |(episode_id, user_id, _)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id, refresh), move |(episode_id, is_youtube, user_id, _)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(info) = call_get_episode_skip_segments(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key = Some(api_key);
+                    let res = call_get_episode_skip_segments(&server_name, &api_key, user_id, episode_id, is_youtube);
+                    if let Ok(info) = res.await {
                         ad_segments.set(info.segments.into_iter().filter(|s| s.kind == "ad").collect());
                         ad_audio.set(info.ad_audio);
                     }
@@ -1014,8 +1023,11 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         });
     }
     let (episode_status, _) = use_store::<EpisodeStatusState>();
-    // The store is only filled from the downloads page, so also trust the episode's own flag.
-    let on_server = props.downloaded || episode_status.downloaded_episodes.is_server_download(episode_id);
+    // The store is only filled from the downloads page, so also trust the episode's own flag. A
+    // YouTube video's audio is fetched to the server before it can be played.
+    let on_server = is_youtube
+        || props.downloaded
+        || episode_status.downloaded_episodes.is_server_download(episode_id);
     let ad_ranges: Vec<(f64, f64)> = ad_segments.iter().map(|s| (s.start_time, s.end_time)).collect();
 
     let status = ai_transcript.as_ref().map(|t| t.status.clone());
@@ -1033,7 +1045,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         sources.push((label, t.clone()));
     }
     if ai_complete {
-        sources.push((i18n.t("episode.transcript_ai").to_string(), ai_transcript_entry(episode_id)));
+        sources.push((i18n.t("episode.transcript_ai").to_string(), ai_transcript_entry(episode_id, is_youtube)));
     }
 
     let on_transcribe = {
@@ -1046,7 +1058,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
                 spawn_transcribe(
-                    server_name.clone(), Some(api_key.clone()), user_id, episode_id,
+                    server_name.clone(), Some(api_key.clone()), user_id, episode_id, is_youtube,
                     submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
                 );
             }
@@ -1133,7 +1145,11 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
                 let msg = if download_first { download_started.clone() } else { started.clone() };
                 let err = err.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, download_first).await {
+                    let api_key = Some(api_key);
+                    let res = call_detect_ads(
+                        &server_name, &api_key, episode_id, user_id, true, download_first, is_youtube,
+                    );
+                    match res.await {
                         Ok(_) => Dispatch::<NotificationState>::global().reduce_mut(|s| s.info_message = Some(msg)),
                         Err(e) => Dispatch::<NotificationState>::global().reduce_mut(|s| s.error_message = Some(format!("{}: {}", err, e))),
                     }
@@ -1163,7 +1179,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
                 let (server_name, api_key) = (server_name.clone(), api_key.clone());
                 let ad_refresh = ad_refresh.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let req = AdSegmentReviewRequest { segment_id, user_id, status };
+                    let req = AdSegmentReviewRequest { segment_id, user_id, status, is_youtube };
                     let _ = call_adjust_ad_segment_review(&server_name, &Some(api_key), &req).await;
                     ad_refresh.set(*ad_refresh + 1);
                 });
@@ -1275,6 +1291,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         html! {
             <TranscriptDownload
                 episode_id={episode_id}
+                is_youtube={is_youtube}
                 episode_title={props.episode_title.clone()}
                 server_name={props.server_name.clone()}
                 api_key={props.api_key.clone()}
@@ -1301,6 +1318,8 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct TranscriptDownloadProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     pub episode_title: String,
     pub server_name: String,
     pub api_key: String,
@@ -1317,14 +1336,16 @@ pub fn transcript_download(props: &TranscriptDownloadProps) -> Html {
     let download = |format: &'static str| {
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        let episode_id = props.episode_id;
+        let (episode_id, is_youtube) = (props.episode_id, props.is_youtube);
         let title = props.episode_title.clone();
         let failed = failed.clone();
         Callback::from(move |_: MouseEvent| {
             let Some(user_id) = user_id else { return };
             let (server_name, api_key, title, failed) = (server_name.clone(), api_key.clone(), title.clone(), failed.clone());
             spawn_local(async move {
-                match call_export_episode_transcript(&server_name, &api_key, user_id, episode_id, format).await {
+                let res =
+                    call_export_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube, format);
+                match res.await {
                     Ok(content) => save_text_file(&transcript_file_name(&title, episode_id, format), &content),
                     Err(e) => Dispatch::<NotificationState>::global()
                         .reduce_mut(|s| s.error_message = Some(format!("{}: {}", failed, e))),
@@ -1385,6 +1406,8 @@ fn save_text_file(file_name: &str, content: &str) {
 #[derive(Properties, PartialEq)]
 pub struct MobileTranscriptActionsProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     pub server_name: String,
     pub api_key: String,
     pub ai_available: bool,
@@ -1407,16 +1430,19 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
     let ai_transcript = use_state(|| Option::<StoredTranscript>::None);
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
+    let is_youtube = props.is_youtube;
 
     {
         let ai_transcript = ai_transcript.clone();
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id), move |(episode_id, is_youtube, user_id)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key = Some(api_key);
+                    let res = call_get_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube);
+                    if let Ok(t) = res.await {
                         ai_transcript.set(t);
                     }
                 });
@@ -1443,7 +1469,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
                 spawn_transcribe(
-                    server_name.clone(), Some(api_key.clone()), user_id, episode_id,
+                    server_name.clone(), Some(api_key.clone()), user_id, episode_id, is_youtube,
                     submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
                 );
             }
@@ -1452,7 +1478,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
 
     let view_ai = {
         let on_view = props.on_view.clone();
-        Callback::from(move |_: MouseEvent| on_view.emit(vec![ai_transcript_entry(episode_id)]))
+        Callback::from(move |_: MouseEvent| on_view.emit(vec![ai_transcript_entry(episode_id, is_youtube)]))
     };
 
     let on_detect_ads = {
@@ -1465,7 +1491,8 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
             let (server_name, api_key) = (server_name.clone(), api_key.clone());
             let (started, err) = (started.clone(), err.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                let res = call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, false).await;
+                let res =
+                    call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, false, is_youtube).await;
                 Dispatch::<NotificationState>::global().reduce_mut(|s| match res {
                     Ok(_) => s.info_message = Some(started),
                     Err(e) => s.error_message = Some(format!("{}: {}", err, e)),
@@ -1484,6 +1511,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
                         </button>
                         <TranscriptDownload
                             episode_id={episode_id}
+                            is_youtube={is_youtube}
                             episode_title={props.episode_title.clone()}
                             server_name={props.server_name.clone()}
                             api_key={props.api_key.clone()}
@@ -2879,6 +2907,7 @@ pub fn epsiode() -> Html {
                                                     } else { html! {} } }
                                                     <MobileTranscriptActions
                                                         episode_id={episode.episodeid}
+                                                        is_youtube={episode.is_youtube}
                                                         server_name={server_name.clone().unwrap_or_default()}
                                                         api_key={api_key.clone().unwrap_or_default().unwrap_or_default()}
                                                         ai_available={*ai_available}
@@ -3180,6 +3209,7 @@ pub fn epsiode() -> Html {
                                                 EpisodeTab::Transcript => html! {
                                                     <TranscriptTab
                                                         episode_id={episode.episodeid}
+                                                        is_youtube={episode.is_youtube}
                                                         feed_transcripts={audio_state.episode_page_transcript.clone().unwrap_or_default()}
                                                         server_name={server_name.clone().unwrap_or_default()}
                                                         api_key={api_key.clone().unwrap_or_default().unwrap_or_default()}
