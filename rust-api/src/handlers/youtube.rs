@@ -800,6 +800,10 @@ pub async fn process_youtube_channel(
     // Audio of the listed videos a subscriber keeps (so never past the longest cutoff).
     let keep: Vec<&str> = listed.iter().map(|v| v.id.as_str()).filter(|id| stored.contains(*id)).collect();
     download_missing_audio(state, &keep).await;
+    for video in &new_episodes {
+        let media = crate::services::media::MediaRef::Video(video.episodeid);
+        crate::services::transcription::maybe_transcribe_new_episode(state.db_pool.clone(), media);
+    }
 
     Ok(new_episodes)
 }
