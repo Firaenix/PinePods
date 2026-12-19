@@ -3339,6 +3339,15 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          {
+            "name": "is_youtube",
+            "in": "query",
+            "description": "The id is a YouTube video's.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -3386,6 +3395,15 @@
               "type": "integer",
               "format": "int32"
             }
+          },
+          {
+            "name": "is_youtube",
+            "in": "query",
+            "description": "The id is a YouTube video's.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -3432,6 +3450,15 @@
             "schema": {
               "type": "integer",
               "format": "int32"
+            }
+          },
+          {
+            "name": "is_youtube",
+            "in": "query",
+            "description": "The id is a YouTube video's.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {
@@ -11162,6 +11189,73 @@
         ]
       }
     },
+    "/api/data/stream_chapters/{episode_id}": {
+      "get": {
+        "tags": [
+          "podcasts"
+        ],
+        "summary": "Stored episode chapters as Podcasting 2.0 JSON, authorised by an RSS or API key",
+        "operationId": "stream_chapters",
+        "parameters": [
+          {
+            "name": "api_key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "user_id",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "episode_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Podcasting 2.0 JSON chapters",
+            "content": {
+              "application/json+chapters": {}
+            }
+          },
+          "401": {
+            "description": "Invalid or missing key"
+          },
+          "404": {
+            "description": "No stored chapters for this episode"
+          }
+        },
+        "security": [
+          {
+            "api_key": []
+          }
+        ]
+      }
+    },
     "/api/data/stream_transcript/{episode_id}": {
       "get": {
         "tags": [
@@ -15083,6 +15177,10 @@
           },
           "status": {
             "type": "string"
+          },
+          "is_youtube": {
+            "type": "boolean",
+            "description": "The segment is on a YouTube video."
           }
         }
       },
@@ -17127,6 +17225,10 @@
           "download_first": {
             "type": "boolean",
             "description": "Download the episode to the server first (when it isn't) and detect ads on that copy, so\nad times match what the user plays."
+          },
+          "is_youtube": {
+            "type": "boolean",
+            "description": "The id is a YouTube video's."
           }
         }
       },
@@ -22733,6 +22835,10 @@
           },
           "force": {
             "type": "boolean"
+          },
+          "is_youtube": {
+            "type": "boolean",
+            "description": "The id is a YouTube video's."
           }
         }
       },

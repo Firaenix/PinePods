@@ -19,7 +19,7 @@ use crate::requests::pod_req::{
     call_fetch_podcasting_2_data, call_get_episode_id, call_get_episode_metadata,
     call_mark_episode_completed, call_mark_episode_uncompleted, call_queue_episode,
     call_remove_downloaded_episode, call_remove_queued_episode, call_remove_saved_episode,
-    call_save_episode, DownloadEpisodeRequest, EpisodeRequest, FetchPodcasting2DataRequest,
+    call_save_episode, Chapter, DownloadEpisodeRequest, EpisodeRequest, FetchPodcasting2DataRequest,
     MarkEpisodeCompletedRequest, QueuePodcastRequest, SavePodcastRequest, Transcript,
     call_get_episode_transcript, call_transcribe_episode, StoredTranscript,
     call_export_episode_transcript,
@@ -219,6 +219,9 @@ pub struct TranscriptInlineProps {
     /// Start with this text in the find box.
     #[prop_or_default]
     pub initial_query: Option<String>,
+    /// Show chapters (feed, embedded, or AI-generated) rendered inline as dividers.
+    #[prop_or_default]
+    pub chapters: Vec<Chapter>,
 }
 
 /// One timed transcript cue parsed from SRT/VTT.
@@ -226,6 +229,7 @@ struct TranscriptCue {
     start: f64,
     end: f64,
     text: String,
+    speaker: Option<String>,
 }
 
 /// Parse an SRT/VTT timestamp (`HH:MM:SS,mmm`, `MM:SS.mmm`, …) into seconds.
@@ -240,11 +244,11 @@ fn parse_ts(s: &str) -> Option<f64> {
     Some(h * 3600.0 + m * 60.0 + sec)
 }
 
-/// Parse SRT/VTT content into timed cues, so we can render the transcript as timestamped,
-/// clickable segments instead of an undifferentiated text blob (#790). Returns empty for content
-/// that has no cue timings (e.g. plain text / HTML), so callers can fall back to paragraphs.
+/// Parse SRT/VTT content into timed cues, preserving WebVTT `<v Speaker>` voice tags so we can
+/// render speaker turns alongside clickable timestamps (#790). Returns empty for content that has
+/// no cue timings (e.g. plain text / HTML), so callers can fall back to paragraphs.
 fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
-    let speaker_re = Regex::new(r"<v\s+[^>]*>").unwrap();
+    let speaker_re = Regex::new(r"<v(?:\.[^\s>]+)*\s+([^>]+)>").unwrap();
     let mut cues = Vec::new();
     let mut lines = content.lines().peekable();
     while let Some(line) = lines.next() {
@@ -253,11 +257,20 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
         let end = parse_ts(line[idx + 3..].split_whitespace().next().unwrap_or(""));
         let (Some(start), Some(end)) = (start, end) else { continue };
         let mut text_parts: Vec<String> = Vec::new();
+        let mut speaker: Option<String> = None;
         while let Some(peek) = lines.peek() {
             if peek.trim().is_empty() || peek.contains("-->") {
                 break;
             }
             let l = lines.next().unwrap();
+            if speaker.is_none() {
+                if let Some(cap) = speaker_re.captures(l) {
+                    let s = cap.get(1).map(|m| m.as_str().trim()).unwrap_or("");
+                    if !s.is_empty() {
+                        speaker = Some(s.to_string());
+                    }
+                }
+            }
             let l = speaker_re.replace_all(l, "");
             let l = l.replace("</v>", "");
             let t = l.trim();
@@ -267,7 +280,7 @@ fn parse_transcript_cues(content: &str) -> Vec<TranscriptCue> {
         }
         let text = text_parts.join(" ");
         if !text.is_empty() {
-            cues.push(TranscriptCue { start, end, text });
+            cues.push(TranscriptCue { start, end, text, speaker });
         }
     }
     cues
@@ -422,7 +435,14 @@ pub fn transcript_inline(props: &TranscriptInlineProps) -> Html {
     let found: Vec<usize> = if needle.is_empty() {
         vec![]
     } else {
-        cues.iter().enumerate().filter(|(_, c)| c.text.to_lowercase().contains(&needle)).map(|(i, _)| i).collect()
+        cues.iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.text.to_lowercase().contains(&needle)
+                    || c.speaker.as_deref().is_some_and(|s| s.to_lowercase().contains(&needle))
+            })
+            .map(|(i, _)| i)
+            .collect()
     };
     let found_pos = if found.is_empty() { 0 } else { (*find_pos).min(found.len() - 1) };
     let found_cue = found.get(found_pos).copied();
@@ -561,33 +581,107 @@ pub fn transcript_inline(props: &TranscriptInlineProps) -> Html {
             } else if let Some(content) = &*transcript_content {
                 {{
                     if !cues.is_empty() {
-                        // Timecoded, clickable transcript with ad ranges highlighted (#790).
+                        // Timecoded, clickable transcript with inline chapters, speaker turns,
+                        // and ad ranges highlighted (#790).
+                        let mut sorted_chapters = props.chapters.clone();
+                        sorted_chapters.sort_by_key(|c| c.startTime.unwrap_or(0));
+                        let mut speaker_palette: Vec<String> = Vec::new();
+                        let mut speaker_idx = |name: &str| -> usize {
+                            if let Some(pos) = speaker_palette.iter().position(|s| s == name) {
+                                pos % 6
+                            } else {
+                                let pos = speaker_palette.len();
+                                speaker_palette.push(name.to_string());
+                                pos % 6
+                            }
+                        };
+                        let mut next_chapter = 0usize;
+                        let mut last_speaker: Option<&str> = None;
+                        let cur_time = ui_state.current_time_seconds;
+                        let mut rows: Vec<Html> = Vec::with_capacity(cues.len() + sorted_chapters.len());
+
+                        for (i, cue) in cues.iter().enumerate() {
+                            // Insert any chapters whose startTime precedes or matches this cue.
+                            while next_chapter < sorted_chapters.len() {
+                                let ch = &sorted_chapters[next_chapter];
+                                let ch_start = ch.startTime.unwrap_or(0);
+                                let emit = if i == 0 && ch_start <= (cue.start.ceil() as i32).max(5) {
+                                    true
+                                } else {
+                                    (ch_start as f64) <= cue.start + 0.5
+                                };
+                                if !emit {
+                                    break;
+                                }
+                                let ch_end = sorted_chapters
+                                    .get(next_chapter + 1)
+                                    .and_then(|c| c.startTime)
+                                    .unwrap_or(i32::MAX);
+                                let is_cur_ch = playing_here
+                                    && cur_time >= ch_start as f64
+                                    && cur_time < ch_end as f64;
+                                let seek_ch = seek.clone();
+                                let on_ch_click = Callback::from(move |e: MouseEvent| {
+                                    seek_ch.emit((ch_start as f64, e));
+                                });
+                                let ch_num = next_chapter + 1;
+                                rows.push(html! {
+                                    <button
+                                        class={classes!("ep-transcript-chapter", is_cur_ch.then_some("is-current"))}
+                                        onclick={on_ch_click}
+                                        key={format!("ch-{ch_num}")}
+                                    >
+                                        <span class="ep-transcript-chapter-num">{ format!("{:02}", ch_num) }</span>
+                                        <span class="ep-transcript-chapter-title">{ &ch.title }</span>
+                                        <span class="ep-transcript-chapter-ts">{ format_time(ch_start) }</span>
+                                    </button>
+                                });
+                                next_chapter += 1;
+                                // Re-show speaker label after a chapter boundary for readability.
+                                last_speaker = None;
+                            }
+
+                            if let Some(spk) = cue.speaker.as_deref() {
+                                if last_speaker != Some(spk) {
+                                    let color_cls = format!("ep-speaker-c{}", speaker_idx(spk));
+                                    rows.push(html! {
+                                        <div class={classes!("ep-transcript-speaker", color_cls)} key={format!("spk-{i}")}>
+                                            <span class="ep-transcript-speaker-dot"></span>
+                                            <span>{ spk }</span>
+                                        </div>
+                                    });
+                                    last_speaker = Some(spk);
+                                }
+                            } else {
+                                last_speaker = None;
+                            }
+
+                            let is_ad = ad_ranges.iter().any(|(s, e)| cue.start < *e && cue.end > *s);
+                            let start = cue.start;
+                            let seek = seek.clone();
+                            let onclick = Callback::from(move |e: MouseEvent| seek.emit((start, e)));
+                            let cls = classes!(
+                                "ep-transcript-cue",
+                                is_ad.then_some("is-ad"),
+                                (current_cue == Some(i)).then_some("is-current"),
+                                (focus_cue == Some(i)).then_some("is-focus"),
+                                (found_cue == Some(i)).then_some("is-found"),
+                            );
+                            rows.push(html! {
+                                <div class={cls} id={format!("ep-cue-{i}")} key={format!("cue-{i}")}>
+                                    <button class="ep-transcript-cue-ts" {onclick} title={i18n.t("episode.transcript_jump_here")}>
+                                        { format_time(start as i32) }
+                                    </button>
+                                    <span class="ep-transcript-cue-text">{ highlight_terms(&cue.text, &find_terms) }</span>
+                                </div>
+                            });
+                        }
                         html! {
                             <>
                             { jump_banner }
                             { find_bar }
                             <div class="ep-transcript-cues">
-                                { for cues.iter().enumerate().map(|(i, cue)| {
-                                    let is_ad = ad_ranges.iter().any(|(s, e)| cue.start < *e && cue.end > *s);
-                                    let start = cue.start;
-                                    let seek = seek.clone();
-                                    let onclick = Callback::from(move |e: MouseEvent| seek.emit((start, e)));
-                                    let cls = classes!(
-                                        "ep-transcript-cue",
-                                        is_ad.then_some("is-ad"),
-                                        (current_cue == Some(i)).then_some("is-current"),
-                                        (focus_cue == Some(i)).then_some("is-focus"),
-                                        (found_cue == Some(i)).then_some("is-found"),
-                                    );
-                                    html! {
-                                        <div class={cls} id={format!("ep-cue-{i}")} key={i}>
-                                            <button class="ep-transcript-cue-ts" {onclick} title={i18n.t("episode.transcript_jump_here")}>
-                                                { format_time(start as i32) }
-                                            </button>
-                                            <span class="ep-transcript-cue-text">{ highlight_terms(&cue.text, &find_terms) }</span>
-                                        </div>
-                                    }
-                                }) }
+                                { for rows }
                             </div>
                             </>
                         }
@@ -848,11 +942,12 @@ enum EpisodeTab {
 }
 
 /// Build the internal `Transcript` entry that renders a stored AI transcript through the same
-/// pipeline as feed transcripts (the backend resolves this URL to SRT).
-fn ai_transcript_entry(episode_id: i32) -> Transcript {
+/// pipeline as feed transcripts (the backend resolves this URL to WebVTT with `<v Speaker>` tags).
+fn ai_transcript_entry(episode_id: i32, is_youtube: bool) -> Transcript {
+    let kind = if is_youtube { "youtube/" } else { "" };
     Transcript {
-        url: format!("pinepods-internal://transcript/{}", episode_id),
-        mime_type: "application/srt".to_string(),
+        url: format!("pinepods-internal://transcript/{}{}", kind, episode_id),
+        mime_type: "text/vtt".to_string(),
         language: Some("AI".to_string()),
         rel: Some("ai".to_string()),
     }
@@ -865,6 +960,7 @@ fn spawn_transcribe(
     api_key: Option<String>,
     user_id: i32,
     episode_id: i32,
+    is_youtube: bool,
     submitting: UseStateHandle<bool>,
     transcript: UseStateHandle<Option<StoredTranscript>>,
     started_msg: String,
@@ -874,7 +970,7 @@ fn spawn_transcribe(
     let force = transcript.as_ref().is_some_and(|t| t.status == "complete");
     submitting.set(true);
     wasm_bindgen_futures::spawn_local(async move {
-        match call_transcribe_episode(&server_name, &api_key, episode_id, user_id, force).await {
+        match call_transcribe_episode(&server_name, &api_key, episode_id, user_id, force, is_youtube).await {
             Ok(_) => {
                 Dispatch::<NotificationState>::global()
                     .reduce_mut(|s| s.info_message = Some(started_msg));
@@ -899,6 +995,8 @@ fn spawn_transcribe(
 #[derive(Properties, PartialEq)]
 pub struct TranscriptTabProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     /// Feed (built-in) transcripts for the episode, if any.
     pub feed_transcripts: Vec<Transcript>,
     pub server_name: String,
@@ -921,6 +1019,8 @@ pub struct TranscriptTabProps {
     pub prefer_source: Option<String>,
     #[prop_or_default]
     pub episode_title: String,
+    #[prop_or_default]
+    pub chapters: Vec<Chapter>,
 }
 
 /// Unified transcript view for the episode's Transcript tab (#726): shows the built-in transcript
@@ -937,17 +1037,20 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
     let selected = use_state(|| Option::<usize>::None);
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
+    let is_youtube = props.is_youtube;
 
     // Load any stored AI transcript for this episode.
     {
         let ai_transcript = ai_transcript.clone();
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id), move |(episode_id, is_youtube, user_id)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key = Some(api_key);
+                    let res = call_get_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube);
+                    if let Ok(t) = res.await {
                         ai_transcript.set(t);
                     }
                 });
@@ -967,11 +1070,22 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
         let refresh = *ad_refresh;
-        use_effect_with((episode_id, user_id, refresh), move |(episode_id, user_id, _)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id, refresh), move |(episode_id, is_youtube, user_id, _)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(info) = call_get_episode_skip_segments(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key_opt = Some(api_key.clone());
+                    let res = call_get_episode_skip_segments(&server_name, &api_key_opt, user_id, episode_id, is_youtube);
+                    if let Ok(info) = res.await {
+                        if info.server_audio && !is_youtube {
+                            crate::components::audio::sync_player_to_server_stream(
+                                episode_id,
+                                &server_name,
+                                &api_key,
+                                user_id,
+                                &Dispatch::<UIState>::global(),
+                            );
+                        }
                         ad_segments.set(info.segments.into_iter().filter(|s| s.kind == "ad").collect());
                         ad_audio.set(info.ad_audio);
                     }
@@ -998,15 +1112,50 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
             || ()
         });
     }
-    let (episode_status, _) = use_store::<EpisodeStatusState>();
-    // The store is only filled from the downloads page, so also trust the episode's own flag.
-    let on_server = props.downloaded || episode_status.downloaded_episodes.is_server_download(episode_id);
     let ad_ranges: Vec<(f64, f64)> = ad_segments.iter().map(|s| (s.start_time, s.end_time)).collect();
 
     let status = ai_transcript.as_ref().map(|t| t.status.clone());
     let ai_complete = status.as_deref() == Some("complete");
     let is_running = matches!(status.as_deref(), Some("running") | Some("pending"));
 
+    // Refresh skip segments, server-audio sync state, and chapters (embedded/AI) whenever an AI
+    // transcript finishes.
+    {
+        let ad_refresh = ad_refresh.clone();
+        let server_name = props.server_name.clone();
+        let api_key = props.api_key.clone();
+        let has_chapters = !props.chapters.is_empty();
+        use_effect_with(ai_complete, move |complete| {
+            if *complete {
+                ad_refresh.set(*ad_refresh + 1);
+                if !has_chapters && !is_youtube {
+                    if let Some(uid) = user_id {
+                        let server_name = server_name.clone();
+                        let api_key = Some(api_key.clone());
+                        wasm_bindgen_futures::spawn_local(async move {
+                            // Try immediately (embedded chapters), then retry once after 6s for
+                            // background AI chapter generation.
+                            for delay_ms in [0u32, 6000] {
+                                if delay_ms > 0 {
+                                    gloo_timers::future::TimeoutFuture::new(delay_ms).await;
+                                }
+                                let req = FetchPodcasting2DataRequest { episode_id, user_id: uid };
+                                if let Ok(resp) = call_fetch_podcasting_2_data(&server_name, &api_key, &req).await {
+                                    if !resp.chapters.is_empty() {
+                                        Dispatch::<UIState>::global().reduce_mut(|state| {
+                                            state.episode_page_chapters = Some(resp.chapters);
+                                        });
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            || ()
+        });
+    }
     // Assemble selectable sources: built-in feed transcript(s) + the AI one (if complete).
     let mut sources: Vec<(String, Transcript)> = Vec::new();
     for t in &props.feed_transcripts {
@@ -1018,7 +1167,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         sources.push((label, t.clone()));
     }
     if ai_complete {
-        sources.push((i18n.t("episode.transcript_ai").to_string(), ai_transcript_entry(episode_id)));
+        sources.push((i18n.t("episode.transcript_ai").to_string(), ai_transcript_entry(episode_id, is_youtube)));
     }
 
     let on_transcribe = {
@@ -1031,7 +1180,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
                 spawn_transcribe(
-                    server_name.clone(), Some(api_key.clone()), user_id, episode_id,
+                    server_name.clone(), Some(api_key.clone()), user_id, episode_id, is_youtube,
                     submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
                 );
             }
@@ -1069,6 +1218,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
                 on_seek={props.on_seek.clone()}
                 focus_time={props.focus_time}
                 initial_query={props.initial_query.clone()}
+                chapters={props.chapters.clone()}
             />
         }
     } else {
@@ -1118,7 +1268,11 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
                 let msg = if download_first { download_started.clone() } else { started.clone() };
                 let err = err.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, download_first).await {
+                    let api_key = Some(api_key);
+                    let res = call_detect_ads(
+                        &server_name, &api_key, episode_id, user_id, true, download_first, is_youtube,
+                    );
+                    match res.await {
                         Ok(_) => Dispatch::<NotificationState>::global().reduce_mut(|s| s.info_message = Some(msg)),
                         Err(e) => Dispatch::<NotificationState>::global().reduce_mut(|s| s.error_message = Some(format!("{}: {}", err, e))),
                     }
@@ -1126,16 +1280,12 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
             }
         })
     };
-    let offer_download = !on_server && *downloads_enabled;
     let on_detect_ads = {
         let start_detect = start_detect.clone();
-        let detect_choice = detect_choice.clone();
         Callback::from(move |_: MouseEvent| {
-            if offer_download {
-                detect_choice.set(true);
-            } else {
-                start_detect.emit(false);
-            }
+            // Transcription/ad detection auto-downloads into DownloadedEpisodes when enabled,
+            // keeping audio, transcript, and ad skip segments aligned without a manual prompt.
+            start_detect.emit(false);
         })
     };
 
@@ -1148,7 +1298,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
                 let (server_name, api_key) = (server_name.clone(), api_key.clone());
                 let ad_refresh = ad_refresh.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let req = AdSegmentReviewRequest { segment_id, user_id, status };
+                    let req = AdSegmentReviewRequest { segment_id, user_id, status, is_youtube };
                     let _ = call_adjust_ad_segment_review(&server_name, &Some(api_key), &req).await;
                     ad_refresh.set(*ad_refresh + 1);
                 });
@@ -1260,6 +1410,7 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
         html! {
             <TranscriptDownload
                 episode_id={episode_id}
+                is_youtube={is_youtube}
                 episode_title={props.episode_title.clone()}
                 server_name={props.server_name.clone()}
                 api_key={props.api_key.clone()}
@@ -1286,6 +1437,8 @@ pub fn transcript_tab(props: &TranscriptTabProps) -> Html {
 #[derive(Properties, PartialEq)]
 pub struct TranscriptDownloadProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     pub episode_title: String,
     pub server_name: String,
     pub api_key: String,
@@ -1302,14 +1455,16 @@ pub fn transcript_download(props: &TranscriptDownloadProps) -> Html {
     let download = |format: &'static str| {
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        let episode_id = props.episode_id;
+        let (episode_id, is_youtube) = (props.episode_id, props.is_youtube);
         let title = props.episode_title.clone();
         let failed = failed.clone();
         Callback::from(move |_: MouseEvent| {
             let Some(user_id) = user_id else { return };
             let (server_name, api_key, title, failed) = (server_name.clone(), api_key.clone(), title.clone(), failed.clone());
             spawn_local(async move {
-                match call_export_episode_transcript(&server_name, &api_key, user_id, episode_id, format).await {
+                let res =
+                    call_export_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube, format);
+                match res.await {
                     Ok(content) => save_text_file(&transcript_file_name(&title, episode_id, format), &content),
                     Err(e) => Dispatch::<NotificationState>::global()
                         .reduce_mut(|s| s.error_message = Some(format!("{}: {}", failed, e))),
@@ -1370,6 +1525,8 @@ fn save_text_file(file_name: &str, content: &str) {
 #[derive(Properties, PartialEq)]
 pub struct MobileTranscriptActionsProps {
     pub episode_id: i32,
+    #[prop_or_default]
+    pub is_youtube: bool,
     pub server_name: String,
     pub api_key: String,
     pub ai_available: bool,
@@ -1392,16 +1549,19 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
     let ai_transcript = use_state(|| Option::<StoredTranscript>::None);
     let submitting = use_state(|| false);
     let episode_id = props.episode_id;
+    let is_youtube = props.is_youtube;
 
     {
         let ai_transcript = ai_transcript.clone();
         let server_name = props.server_name.clone();
         let api_key = props.api_key.clone();
-        use_effect_with((episode_id, user_id), move |(episode_id, user_id)| {
-            let episode_id = *episode_id;
+        use_effect_with((episode_id, is_youtube, user_id), move |(episode_id, is_youtube, user_id)| {
+            let (episode_id, is_youtube) = (*episode_id, *is_youtube);
             if let Some(user_id) = *user_id {
                 wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(t) = call_get_episode_transcript(&server_name, &Some(api_key), user_id, episode_id).await {
+                    let api_key = Some(api_key);
+                    let res = call_get_episode_transcript(&server_name, &api_key, user_id, episode_id, is_youtube);
+                    if let Ok(t) = res.await {
                         ai_transcript.set(t);
                     }
                 });
@@ -1428,7 +1588,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
         Callback::from(move |_: MouseEvent| {
             if let Some(user_id) = user_id {
                 spawn_transcribe(
-                    server_name.clone(), Some(api_key.clone()), user_id, episode_id,
+                    server_name.clone(), Some(api_key.clone()), user_id, episode_id, is_youtube,
                     submitting.clone(), ai_transcript.clone(), started.clone(), err.clone(),
                 );
             }
@@ -1437,7 +1597,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
 
     let view_ai = {
         let on_view = props.on_view.clone();
-        Callback::from(move |_: MouseEvent| on_view.emit(vec![ai_transcript_entry(episode_id)]))
+        Callback::from(move |_: MouseEvent| on_view.emit(vec![ai_transcript_entry(episode_id, is_youtube)]))
     };
 
     let on_detect_ads = {
@@ -1450,7 +1610,8 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
             let (server_name, api_key) = (server_name.clone(), api_key.clone());
             let (started, err) = (started.clone(), err.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                let res = call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, false).await;
+                let res =
+                    call_detect_ads(&server_name, &Some(api_key), episode_id, user_id, true, false, is_youtube).await;
                 Dispatch::<NotificationState>::global().reduce_mut(|s| match res {
                     Ok(_) => s.info_message = Some(started),
                     Err(e) => s.error_message = Some(format!("{}: {}", err, e)),
@@ -1469,6 +1630,7 @@ pub fn mobile_transcript_actions(props: &MobileTranscriptActionsProps) -> Html {
                         </button>
                         <TranscriptDownload
                             episode_id={episode_id}
+                            is_youtube={is_youtube}
                             episode_title={props.episode_title.clone()}
                             server_name={props.server_name.clone()}
                             api_key={props.api_key.clone()}
@@ -2786,6 +2948,7 @@ pub fn epsiode() -> Html {
                                                     } else { html! {} } }
                                                     <MobileTranscriptActions
                                                         episode_id={episode.episodeid}
+                                                        is_youtube={episode.is_youtube}
                                                         server_name={server_name.clone().unwrap_or_default()}
                                                         api_key={api_key.clone().unwrap_or_default().unwrap_or_default()}
                                                         ai_available={*ai_available}
@@ -3087,6 +3250,7 @@ pub fn epsiode() -> Html {
                                                 EpisodeTab::Transcript => html! {
                                                     <TranscriptTab
                                                         episode_id={episode.episodeid}
+                                                        is_youtube={episode.is_youtube}
                                                         feed_transcripts={audio_state.episode_page_transcript.clone().unwrap_or_default()}
                                                         server_name={server_name.clone().unwrap_or_default()}
                                                         api_key={api_key.clone().unwrap_or_default().unwrap_or_default()}
@@ -3101,6 +3265,7 @@ pub fn epsiode() -> Html {
                                                         initial_query={transcript_link.1.clone()}
                                                         prefer_source={transcript_link.2.clone()}
                                                         episode_title={episode.episodetitle.clone()}
+                                                        chapters={audio_state.episode_page_chapters.clone().unwrap_or_default()}
                                                     />
                                                 },
                                                 EpisodeTab::People => html! {
@@ -3195,15 +3360,17 @@ mod transcript_tests {
     use wasm_bindgen_test::wasm_bindgen_test;
 
     #[wasm_bindgen_test]
-    fn srt_and_vtt_cues_are_timed_and_speakers_removed() {
+    fn srt_and_vtt_cues_are_timed_and_speakers_extracted() {
         let vtt = "WEBVTT\n\n00:00:01.500 --> 00:00:04.000\n<v Host>Welcome</v> back\nto the show\n\n1\n01:02:03,000 --> 01:02:05,000\nLater on\n";
         let cues = parse_transcript_cues(vtt);
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].start, 1.5);
         assert_eq!(cues[0].end, 4.0);
         assert_eq!(cues[0].text, "Welcome back to the show");
+        assert_eq!(cues[0].speaker.as_deref(), Some("Host"));
         assert_eq!(cues[1].start, 3723.0);
         assert_eq!(cues[1].text, "Later on");
+        assert_eq!(cues[1].speaker, None);
     }
 
     #[wasm_bindgen_test]
