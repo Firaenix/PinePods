@@ -183,6 +183,17 @@ CREATE TABLE "EpisodeQueue" (
     is_youtube BOOLEAN DEFAULT 0,
     FOREIGN KEY (userid) REFERENCES "Users"(userid)
 );
+CREATE TABLE "EpisodeChapters" (
+    chaptersetid INTEGER PRIMARY KEY AUTOINCREMENT,
+    episodeid INTEGER,
+    videoid INTEGER,
+    source TEXT NOT NULL DEFAULT 'ai',
+    chapters TEXT NOT NULL,
+    createdat TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((((episodeid IS NOT NULL) AND (videoid IS NULL)) OR ((episodeid IS NULL) AND (videoid IS NOT NULL)))),
+    FOREIGN KEY (episodeid) REFERENCES "Episodes"(episodeid) ON DELETE CASCADE,
+    FOREIGN KEY (videoid) REFERENCES "YouTubeVideos"(videoid) ON DELETE CASCADE
+);
 CREATE TABLE "EpisodeSkipSegments" (
     segmentid INTEGER PRIMARY KEY AUTOINCREMENT,
     episodeid INTEGER,
@@ -588,6 +599,17 @@ CREATE TABLE "PodcastPeople" (
     FOREIGN KEY (personid) REFERENCES "Persons"(personid) ON DELETE CASCADE,
     FOREIGN KEY (podcastid) REFERENCES "Podcasts"(podcastid) ON DELETE CASCADE
 );
+CREATE TABLE "PodcastVoiceprints" (
+    voiceprintid INTEGER PRIMARY KEY AUTOINCREMENT,
+    scopekey TEXT NOT NULL,
+    speakername TEXT NOT NULL,
+    namenormalized TEXT NOT NULL,
+    embedding TEXT NOT NULL,
+    samplecount INTEGER NOT NULL DEFAULT 1,
+    speakingseconds REAL NOT NULL DEFAULT 0,
+    updatedat TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (scopekey, namenormalized)
+);
 CREATE TABLE "Podcasts" (
     podcastid INTEGER PRIMARY KEY AUTOINCREMENT,
     podcastindexid INTEGER,
@@ -913,6 +935,8 @@ CREATE INDEX idx_episodequeue_userid ON "EpisodeQueue" (userid);
 CREATE INDEX idx_episodequeue_userid_queueposition ON "EpisodeQueue" (userid, queueposition);
 CREATE INDEX idx_skip_segments_episodeid ON "EpisodeSkipSegments" (episodeid);
 CREATE INDEX idx_skip_segments_videoid ON "EpisodeSkipSegments" (videoid);
+CREATE INDEX idx_episode_chapters_episodeid ON "EpisodeChapters" (episodeid);
+CREATE INDEX idx_episode_chapters_videoid ON "EpisodeChapters" (videoid);
 CREATE INDEX idx_episode_transcripts_episodeid ON "EpisodeTranscripts" (episodeid);
 CREATE INDEX idx_episode_transcripts_videoid ON "EpisodeTranscripts" (videoid);
 CREATE INDEX idx_episodes_completed ON "Episodes" (completed);
@@ -961,6 +985,7 @@ CREATE INDEX idx_playlist_contents_playlistid ON "PlaylistContents" (playlistid)
 CREATE INDEX idx_playlist_contents_videoid ON "PlaylistContents" (videoid);
 CREATE INDEX idx_playlists_userid ON "Playlists" (userid);
 CREATE INDEX idx_podcast_feed_aliases_podcast ON "PodcastFeedAliases" (podcastid);
+CREATE INDEX idx_podcast_voiceprints_scope ON "PodcastVoiceprints" (scopekey);
 CREATE INDEX idx_podcastpeople_person ON "PodcastPeople" (personid);
 CREATE INDEX idx_podcasts_displaypodcast ON "Podcasts" (displaypodcast);
 CREATE INDEX idx_podcasts_feedid ON "Podcasts" (feedid);

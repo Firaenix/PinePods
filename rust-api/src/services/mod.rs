@@ -5,6 +5,8 @@ pub mod ai_settings;
 pub mod audio_duration;
 pub mod audio_processing;
 pub mod auth;
+pub mod chapters;
+pub mod diarization;
 pub mod download_metadata;
 pub mod episode_aliases;
 pub mod feed_health;

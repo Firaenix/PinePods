@@ -229,6 +229,229 @@ async fn fail_row(db_pool: &DatabasePool, transcript_id: i64) {
 /// Temp directory (under the shared downloads mount so the AI sidecar can read it) for audio we
 /// fetch only to transcribe and then delete.
 
+/// Sanitize a podcast or episode title into a filesystem-safe component matching `tasks.rs`.
+fn safe_filename_part(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+struct AutoDownload {
+    path: String,
+    fingerprint: Option<String>,
+    /// `(episode_id, user_id)` if this call freshly downloaded & inserted a `DownloadedEpisodes` row
+    /// (cleaned up if transcription fails so retries don't reuse corrupt/failed audio).
+    created_for: Option<(i32, i32)>,
+}
+
+/// Remove an auto-downloaded file and its `DownloadedEpisodes` row if transcription failed.
+async fn cleanup_failed_auto_download(db_pool: &DatabasePool, episode_id: i32, user_id: i32, path: &str) {
+    let _ = std::fs::remove_file(path);
+    dialect_match!(db_pool, {
+        pg(pool) => {
+            let _ = q::query(r#"DELETE FROM "DownloadedEpisodes" WHERE episodeid = $1 AND userid = $2"#)
+                .bind(episode_id)
+                .bind(user_id)
+                .execute(pool)
+                .await;
+        },
+        mysql(pool) => {
+            let _ = sqlx::query("DELETE FROM DownloadedEpisodes WHERE EpisodeID = ? AND UserID = ?")
+                .bind(episode_id)
+                .bind(user_id)
+                .execute(pool)
+                .await;
+        },
+    });
+}
+
+/// Download an episode straight into the server downloads directory and record it in
+/// `DownloadedEpisodes`, so transcription, ad detection, and playback all share the exact same
+/// audio bytes (avoiding DAI drift between streamed and analyzed copies).
+///
+/// Returns `Ok(None)` when server downloads are disabled by the administrator so the caller can
+/// fall back to a temporary file.
+async fn ensure_episode_download(
+    db_pool: &DatabasePool,
+    episode_id: i32,
+    prefer_user: Option<i32>,
+) -> Result<Option<AutoDownload>, String> {
+    let (url, title, podcast_name, pub_date, podcast_owner, username, password) = dialect_match!(db_pool, {
+        pg(pool) => {
+            let row = q::query(r#"
+                SELECT e.episodeurl, e.episodetitle, p.podcastname, e.episodepubdate,
+                       p.userid, p.username, p.password
+                FROM "Episodes" e JOIN "Podcasts" p ON e.feedid = p.feedid
+                WHERE e.episodeid = $1 LIMIT 1
+            "#)
+            .bind(episode_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            (
+                row.try_get::<String, _>("episodeurl").map_err(|e| e.to_string())?,
+                row.try_get::<String, _>("episodetitle").map_err(|e| e.to_string())?,
+                row.try_get::<String, _>("podcastname").map_err(|e| e.to_string())?,
+                row.try_get::<Option<chrono::NaiveDateTime>, _>("episodepubdate").ok().flatten(),
+                row.try_get::<i32, _>("userid").map_err(|e| e.to_string())?,
+                row.try_get::<Option<String>, _>("username").ok().flatten(),
+                row.try_get::<Option<String>, _>("password").ok().flatten(),
+            )
+        },
+        mysql(pool) => {
+            let row = sqlx::query("
+                SELECT e.EpisodeURL, e.EpisodeTitle, p.PodcastName, e.EpisodePubDate,
+                       p.UserID, p.Username, p.Password
+                FROM Episodes e JOIN Podcasts p ON e.FeedID = p.FeedID
+                WHERE e.EpisodeID = ? LIMIT 1
+            ")
+            .bind(episode_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            (
+                row.try_get::<String, _>("EpisodeURL").map_err(|e| e.to_string())?,
+                row.try_get::<String, _>("EpisodeTitle").map_err(|e| e.to_string())?,
+                row.try_get::<String, _>("PodcastName").map_err(|e| e.to_string())?,
+                row.try_get::<Option<chrono::NaiveDateTime>, _>("EpisodePubDate").ok().flatten(),
+                row.try_get::<i32, _>("UserID").map_err(|e| e.to_string())?,
+                row.try_get::<Option<String>, _>("Username").ok().flatten(),
+                row.try_get::<Option<String>, _>("Password").ok().flatten(),
+            )
+        },
+    });
+
+    if let Some(raw) = url.strip_prefix("local://") {
+        let resolved = crate::handlers::local_podcast::validate_local_media_path(raw)
+            .map_err(|e| e.to_string())?;
+        let path = resolved.to_string_lossy().to_string();
+        let fp = audio_processing::audio_fingerprint(&path).await.ok();
+        return Ok(Some(AutoDownload { path, fingerprint: fp, created_for: None }));
+    }
+
+    if !db_pool.download_status().await.unwrap_or(false) {
+        return Ok(None);
+    }
+
+    let owner_user = prefer_user.unwrap_or(podcast_owner);
+    let safe_podcast = safe_filename_part(&podcast_name);
+    let safe_episode = safe_filename_part(&title);
+    let download_dir = std::path::Path::new(&crate::paths::downloads_dir()).join(&safe_podcast);
+    std::fs::create_dir_all(&download_dir)
+        .map_err(|e| format!("failed to create download directory: {}", e))?;
+
+    let pub_date_str = pub_date
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| chrono::Utc::now().format("%Y-%m-%d").to_string());
+    let filename = format!("{}_{}_{}_{}.mp3", pub_date_str, safe_episode, owner_user, episode_id);
+    let file_path = download_dir.join(&filename);
+    let path_str = file_path.to_string_lossy().to_string();
+
+    let reused = audio_processing::reuse_download(db_pool, episode_id, owner_user, &file_path).await;
+    if reused.is_none() {
+        crate::services::url_guard::ensure_safe_public_url_async(&url)
+            .await
+            .map_err(|reason| format!("refusing to fetch episode URL: {}", reason))?;
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                match crate::services::url_guard::ensure_safe_public_url(attempt.url().as_str()) {
+                    Ok(()) => attempt.follow(),
+                    Err(_) => attempt.stop(),
+                }
+            }))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut req = client
+            .get(&url)
+            .header("User-Agent", "PinePods/1.0")
+            .header("Accept", "*/*");
+        if let Some((u, p)) = crate::services::http::feed_credentials(username.as_deref(), password.as_deref()) {
+            req = req.basic_auth(u, Some(p));
+        }
+        let mut resp = req.send().await.map_err(|e| format!("download failed: {}", e))?;
+        if !resp.status().is_success() {
+            return Err(format!("download returned {}", resp.status()));
+        }
+        if let Some(ct) = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            let ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if ct == "text/html" || ct == "application/xhtml+xml" {
+                return Err(format!("episode URL returned a web page ({})", ct));
+            }
+        }
+        let part_path = download_dir.join(format!(".{}.part", filename));
+        let write_result: Result<(), String> = async {
+            let mut file = std::fs::File::create(&part_path).map_err(|e| e.to_string())?;
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download failed: {}", e))? {
+                std::io::Write::write_all(&mut file, &chunk).map_err(|e| e.to_string())?;
+            }
+            drop(file);
+            std::fs::rename(&part_path, &file_path).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(e);
+        }
+    }
+
+    let file_size = tokio::fs::metadata(&file_path)
+        .await
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    let already_recorded = db_pool
+        .check_downloaded(owner_user, episode_id, false)
+        .await
+        .unwrap_or(false);
+    let mut created_for = None;
+    if !already_recorded {
+        let insert_res: Result<(), sqlx::Error> = dialect_match!(db_pool, {
+            pg(pool) => q::query(r#"
+                INSERT INTO "DownloadedEpisodes" (userid, episodeid, downloadedsize, downloadedlocation)
+                VALUES ($1, $2, $3, $4)
+            "#)
+            .bind(owner_user)
+            .bind(episode_id)
+            .bind(file_size)
+            .bind(&path_str)
+            .execute(pool)
+            .await
+            .map(|_| ()),
+            mysql(pool) => sqlx::query(
+                "INSERT INTO DownloadedEpisodes (UserID, EpisodeID, DownloadedSize, DownloadedLocation) VALUES (?, ?, ?, ?)"
+            )
+            .bind(owner_user)
+            .bind(episode_id)
+            .bind(file_size)
+            .bind(&path_str)
+            .execute(pool)
+            .await
+            .map(|_| ()),
+        });
+        if let Err(e) = insert_res {
+            warn!("Could not record auto-download for episode {} (user {}): {}", episode_id, owner_user, e);
+        } else if reused.is_none() {
+            created_for = Some((episode_id, owner_user));
+        }
+    }
+
+    let fingerprint = match reused {
+        Some((_, fp)) => fp,
+        None => audio_processing::audio_fingerprint(&path_str).await.ok(),
+    };
+    if let Some(fp) = &fingerprint {
+        if let Err(e) = audio_processing::set_download_fingerprint(db_pool, episode_id, owner_user, fp).await {
+            warn!("Could not store fingerprint for auto-downloaded episode {}: {}", episode_id, e);
+        }
+    }
+
+    Ok(Some(AutoDownload { path: path_str, fingerprint, created_for }))
+}
+
 /// Download an episode's audio to a temp file under the shared downloads mount, so transcription
 /// works even when the user hasn't downloaded the episode. Returns the temp path; caller deletes it.
 async fn fetch_episode_audio_temp(db_pool: &DatabasePool, episode_id: i32) -> Result<String, String> {
@@ -395,22 +618,62 @@ pub async fn transcribe_episode(
     let download = prefer_user
         .and_then(|u| audio_processing::user_download(&downloads, media, u))
         .or_else(|| downloads.first());
-    let (file_path, is_temp, fingerprint, source) = match (download, media) {
+    let (file_path, is_temp, fingerprint, source, auto_created) = match (download, media) {
+        (Some(d), MediaRef::Episode(episode_id)) => {
+            // If another user already downloaded this episode, link it for `prefer_user` too so
+            // playback and ad-match see their own matching server download automatically.
+            if let Some(uid) = prefer_user {
+                if d.user_id != uid && db_pool.download_status().await.unwrap_or(false) {
+                    if let Ok(Some(dl)) = ensure_episode_download(db_pool, episode_id, Some(uid)).await {
+                        (dl.path, false, dl.fingerprint, AUDIO_SOURCE_DOWNLOAD, dl.created_for)
+                    } else {
+                        (
+                            d.path.clone(),
+                            false,
+                            audio_processing::download_fingerprint(db_pool, d, media).await,
+                            AUDIO_SOURCE_DOWNLOAD,
+                            None,
+                        )
+                    }
+                } else {
+                    (
+                        d.path.clone(),
+                        false,
+                        audio_processing::download_fingerprint(db_pool, d, media).await,
+                        AUDIO_SOURCE_DOWNLOAD,
+                        None,
+                    )
+                }
+            } else {
+                (
+                    d.path.clone(),
+                    false,
+                    audio_processing::download_fingerprint(db_pool, d, media).await,
+                    AUDIO_SOURCE_DOWNLOAD,
+                    None,
+                )
+            }
+        }
         (Some(d), _) => (
             d.path.clone(),
             false,
             audio_processing::download_fingerprint(db_pool, d, media).await,
             AUDIO_SOURCE_DOWNLOAD,
+            None,
         ),
         (None, MediaRef::Episode(episode_id)) => {
-            let tmp = fetch_episode_audio_temp(db_pool, episode_id).await?;
-            let fp = audio_processing::audio_fingerprint(&tmp).await.ok();
-            (tmp, true, fp, AUDIO_SOURCE_STREAM)
+            if let Some(dl) = ensure_episode_download(db_pool, episode_id, prefer_user).await? {
+                (dl.path, false, dl.fingerprint, AUDIO_SOURCE_DOWNLOAD, dl.created_for)
+            } else {
+                let tmp = fetch_episode_audio_temp(db_pool, episode_id).await?;
+                let fp = audio_processing::audio_fingerprint(&tmp).await.ok();
+                (tmp, true, fp, AUDIO_SOURCE_STREAM, None)
+            }
         }
         (None, MediaRef::Video(video_id)) => {
             let path = audio_processing::fetch_video_audio(db_pool, video_id).await?;
             let fp = audio_processing::audio_fingerprint(&path).await.ok();
-            (path, false, fp, AUDIO_SOURCE_DOWNLOAD)
+            (path, false, fp, AUDIO_SOURCE_DOWNLOAD, None)
         }
     };
 
@@ -429,19 +692,26 @@ pub async fn transcribe_episode(
             Err(e) => Err(e),
         },
     };
-    if is_temp {
-        let _ = std::fs::remove_file(&file_path); // best-effort cleanup
-    }
     match result {
-        Ok(result) => {
-            let segments_json = serde_json::to_string(
-                &result
-                    .segments
-                    .iter()
-                    .map(|s| serde_json::json!({ "start": s.start, "end": s.end, "text": s.text }))
-                    .collect::<Vec<_>>(),
+        Ok(mut result) => {
+            // Diarize + name speakers and extract embedded ID3/MP4 chapters while the audio file
+            // is still on disk. Both are best-effort and never fail transcription.
+            crate::services::diarization::diarize_and_name_segments(
+                db_pool,
+                media,
+                &file_path,
+                &mut result.segments,
             )
-            .unwrap_or_else(|_| "[]".to_string());
+            .await;
+            let found_embedded_chapters =
+                crate::services::chapters::extract_and_store_embedded(db_pool, media, &file_path).await;
+            if is_temp {
+                let _ = std::fs::remove_file(&file_path); // best-effort cleanup
+            } else if let Some((ep_id, _)) = auto_created {
+                audio_processing::maybe_detect_silence_after_download(db_pool.clone(), ep_id);
+            }
+
+            let segments_json = serde_json::to_string(&result.segments).unwrap_or_else(|_| "[]".to_string());
             let audio = AudioCopy {
                 fingerprint,
                 duration: (result.duration > 0.0).then_some(result.duration),
@@ -459,9 +729,24 @@ pub async fn transcribe_episode(
             // Chain ad detection if a subscriber opted in, or ads had been found before (safe
             // against the ad path's own transcription trigger via an in-flight guard).
             crate::services::ad_detection::maybe_detect_ads_after_transcript(db_pool.clone(), media, redetect);
+            // Auto-generate show chapters when neither feed nor embedded chapters exist.
+            if !found_embedded_chapters {
+                crate::services::chapters::maybe_generate_chapters_after_transcript(
+                    db_pool.clone(),
+                    media,
+                    result.segments,
+                    result.duration,
+                    false,
+                );
+            }
             Ok(())
         }
         Err(e) => {
+            if is_temp {
+                let _ = std::fs::remove_file(&file_path); // best-effort cleanup
+            } else if let Some((ep_id, uid)) = auto_created {
+                cleanup_failed_auto_download(db_pool, ep_id, uid, &file_path).await;
+            }
             fail_row(db_pool, transcript_id).await;
             Err(e)
         }
@@ -575,43 +860,102 @@ pub async fn export_episode_transcript(
         Some(json) => serde_json::from_str(json).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let cues = segments.iter().map(|seg| {
-        let start = seg.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        let end = seg.get("end").and_then(|v| v.as_f64()).unwrap_or(start);
-        let text = seg.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
-        (start, end, text)
-    });
+    let cues: Vec<(f64, f64, &str, Option<&str>)> = segments
+        .iter()
+        .map(|seg| {
+            let start = seg.get("start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let end = seg.get("end").and_then(|v| v.as_f64()).unwrap_or(start);
+            let text = seg.get("text").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let speaker = seg
+                .get("speaker")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            (start, end, text, speaker)
+        })
+        .collect();
 
     Ok(Some(match format {
         TranscriptFormat::Srt => {
-            if segments.is_empty() {
+            if cues.is_empty() {
                 return Ok(None);
             }
-            cues.enumerate()
-                .map(|(i, (start, end, text))| {
-                    format!("{}\n{} --> {}\n{}\n\n", i + 1, cue_timestamp(start, ','), cue_timestamp(end, ','), text)
+            cues.iter()
+                .enumerate()
+                .map(|(i, (start, end, text, speaker))| {
+                    let body = match speaker {
+                        Some(spk) => format!("{}: {}", spk, text),
+                        None => (*text).to_string(),
+                    };
+                    format!("{}\n{} --> {}\n{}\n\n", i + 1, cue_timestamp(*start, ','), cue_timestamp(*end, ','), body)
                 })
                 .collect()
         }
         TranscriptFormat::Vtt => {
-            if segments.is_empty() {
+            if cues.is_empty() {
                 return Ok(None);
             }
             let mut vtt = String::from("WEBVTT\n\n");
-            for (start, end, text) in cues {
-                vtt.push_str(&format!("{} --> {}\n{}\n\n", cue_timestamp(start, '.'), cue_timestamp(end, '.'), text));
+            for (start, end, text, speaker) in &cues {
+                let body = match speaker {
+                    Some(spk) => format!("<v {}>{}</v>", spk.replace(['<', '>'], ""), text),
+                    None => (*text).to_string(),
+                };
+                vtt.push_str(&format!("{} --> {}\n{}\n\n", cue_timestamp(*start, '.'), cue_timestamp(*end, '.'), body));
             }
             vtt
         }
-        TranscriptFormat::Txt => match stored.full_text.filter(|t| !t.trim().is_empty()) {
-            Some(text) => format!("{}\n", text.trim()),
-            None if !segments.is_empty() => cues.map(|(_, _, text)| text).collect::<Vec<_>>().join("\n") + "\n",
-            None => return Ok(None),
-        },
+        TranscriptFormat::Txt => {
+            let has_speakers = cues.iter().any(|(_, _, _, spk)| spk.is_some());
+            if has_speakers {
+                let mut out = String::new();
+                let mut cur_speaker: Option<&str> = None;
+                for (_, _, text, speaker) in &cues {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    if *speaker != cur_speaker {
+                        if !out.is_empty() {
+                            out.push_str("\n\n");
+                        }
+                        if let Some(spk) = speaker {
+                            out.push_str(spk);
+                            out.push_str(": ");
+                        }
+                        cur_speaker = *speaker;
+                    } else if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(text);
+                }
+                if out.is_empty() {
+                    return Ok(None);
+                }
+                out.push('\n');
+                out
+            } else {
+                match stored.full_text.filter(|t| !t.trim().is_empty()) {
+                    Some(text) => format!("{}\n", text.trim()),
+                    None if !cues.is_empty() => {
+                        cues.iter().map(|(_, _, text, _)| *text).collect::<Vec<_>>().join("\n") + "\n"
+                    }
+                    None => return Ok(None),
+                }
+            }
+        }
     }))
 }
 
-/// The finished generated transcript for an episode as SRT, for the in-app transcript view.
+/// The finished generated transcript for an episode as WebVTT (preserving `<v Speaker>` tags),
+/// for the in-app transcript view.
+pub async fn get_episode_transcript_vtt(
+    db_pool: &DatabasePool,
+    media: MediaRef,
+) -> Result<Option<String>, String> {
+    export_episode_transcript(db_pool, media, TranscriptFormat::Vtt).await
+}
+
+/// The finished generated transcript for an episode as SRT.
 pub async fn get_episode_transcript_srt(
     db_pool: &DatabasePool,
     media: MediaRef,
@@ -744,12 +1088,18 @@ pub fn maybe_transcribe_new_episode(db_pool: DatabasePool, media: MediaRef) {
 /// came from a copy that no longer exists on the server, e.g. a one-off stream with other ads.
 pub fn after_download(db_pool: DatabasePool, media: MediaRef, user_id: i32) {
     tokio::spawn(async move {
+        // Extract any embedded ID3/MP4 chapters from the downloaded file right away, even when
+        // AI transcription is off or this feed doesn't auto-transcribe.
+        if let Ok(downloads) = audio_processing::media_downloads(&db_pool, media).await {
+            if let Some(dl) = audio_processing::user_download(&downloads, media, user_id).or_else(|| downloads.first()) {
+                let _ = crate::services::chapters::extract_and_store_embedded(&db_pool, media, &dl.path).await;
+            }
+        }
         if !ai_client::transcription_active(&db_pool).await {
             return;
         }
         let (opted_in, _) = auto_transcribe_opt_in(&db_pool, media).await;
         let analyzed = analyzed_audio(&db_pool, media).await;
-        let had_ads = crate::services::ad_detection::has_ad_segments(&db_pool, media).await;
 
         let force = match &analyzed {
             None => {
@@ -759,9 +1109,6 @@ pub fn after_download(db_pool: DatabasePool, media: MediaRef, user_id: i32) {
                 false
             }
             Some(copy) => {
-                if !opted_in && !had_ads {
-                    return;
-                }
                 let downloads = audio_processing::media_downloads(&db_pool, media).await.unwrap_or_default();
                 let mut analyzed_copy_on_server = false;
                 for d in &downloads {

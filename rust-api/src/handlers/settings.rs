@@ -4342,7 +4342,20 @@ pub async fn get_episode_skip_segments(
         None
     };
 
-    Ok(Json(serde_json::json!({ "segments": segments, "ad_audio": audio })))
+    let server_audio = if query.is_youtube {
+        false
+    } else {
+        crate::services::audio_processing::episode_downloads(&state.db_pool, query.episode_id)
+            .await
+            .map(|d| d.iter().any(|e| std::path::Path::new(&e.path).exists()))
+            .unwrap_or(false)
+    };
+
+    Ok(Json(serde_json::json!({
+        "segments": segments,
+        "ad_audio": audio,
+        "server_audio": server_audio,
+    })))
 }
 
 // Manually (re-)run silence detection for one episode as a tracked background task
