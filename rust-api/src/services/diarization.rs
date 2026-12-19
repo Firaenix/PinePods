@@ -104,6 +104,31 @@ struct MediaContext {
     guests: Vec<String>,
 }
 
+/// Fetch raw speaker diarization turns and embeddings from the configured diarization endpoint.
+/// Returns `None` when diarization is unconfigured, unsupported, or fails (all non-fatal).
+pub async fn fetch_diarization(
+    db_pool: &DatabasePool,
+    media: MediaRef,
+    file_path: &str,
+) -> Option<DiarizeResponse> {
+    let Some((url, api_key)) = resolve_diarize_endpoint(db_pool).await else {
+        debug!("No diarization endpoint configured for {}", media);
+        return None;
+    };
+
+    match request_diarization(&url, api_key.as_deref(), file_path).await {
+        Ok(Some(resp)) => Some(resp),
+        Ok(None) => {
+            debug!("Diarization endpoint {} not supported; skipping for {}", url, media);
+            None
+        }
+        Err(e) => {
+            warn!("Diarization failed for {} (continuing without speakers): {}", media, e);
+            None
+        }
+    }
+}
+
 /// Enrich `segments` in-place with speaker labels via local diarization + voiceprints + LLM naming.
 /// Returns `true` if speaker labels were attached. Any diarization error is non-fatal and logged.
 pub async fn diarize_and_name_segments(
@@ -115,23 +140,23 @@ pub async fn diarize_and_name_segments(
     if segments.is_empty() {
         return false;
     }
-
-    let Some((url, api_key)) = resolve_diarize_endpoint(db_pool).await else {
-        debug!("No diarization endpoint configured for {}", media);
+    let Some(response) = fetch_diarization(db_pool, media, file_path).await else {
         return false;
     };
+    apply_diarization(db_pool, media, response, segments).await
+}
 
-    let response = match request_diarization(&url, api_key.as_deref(), file_path).await {
-        Ok(Some(resp)) => resp,
-        Ok(None) => {
-            debug!("Diarization endpoint {} not supported; skipping for {}", url, media);
-            return false;
-        }
-        Err(e) => {
-            warn!("Diarization failed for {} (continuing without speakers): {}", media, e);
-            return false;
-        }
-    };
+/// Align pre-fetched diarization turns onto `segments`, resolve speaker names via stored
+/// voiceprints + LLM naming, and persist updated voiceprints.
+pub async fn apply_diarization(
+    db_pool: &DatabasePool,
+    media: MediaRef,
+    response: DiarizeResponse,
+    segments: &mut [AiSegment],
+) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
 
     if response.turns.is_empty() {
         debug!("Diarization returned 0 turns for {}", media);
@@ -976,6 +1001,9 @@ async fn upsert_voiceprint(
     embedding: &[f32],
     speaking_seconds: f64,
 ) -> Result<(), String> {
+    static VOICEPRINT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = VOICEPRINT_LOCK.lock().await;
+
     let norm_name = normalize_speaker_name(speaker_name);
     let existing = load_voiceprints(db_pool, scope_key)
         .await?

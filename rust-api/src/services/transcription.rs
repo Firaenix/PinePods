@@ -681,6 +681,16 @@ pub async fn transcribe_episode(
     clear_generated(db_pool, media).await?;
     let transcript_id = insert_running(db_pool, media).await?;
 
+    // Start diarization concurrently with ASR so GPU transcription and CPU diarization overlap.
+    // Best-effort: aborted on ASR failure and ignored if unconfigured or unavailable.
+    let diarize_handle = {
+        let db = db_pool.clone();
+        let path = file_path.clone();
+        tokio::spawn(async move {
+            crate::services::diarization::fetch_diarization(&db, media, &path).await
+        })
+    };
+
     let result = match ai_settings::asr_route(db_pool).await {
         ai_settings::AiRoute::Sidecar => {
             // Use the admin-configured whisper model (AISettings), falling back to the sidecar default.
@@ -694,15 +704,17 @@ pub async fn transcribe_episode(
     };
     match result {
         Ok(mut result) => {
-            // Diarize + name speakers and extract embedded ID3/MP4 chapters while the audio file
-            // is still on disk. Both are best-effort and never fail transcription.
-            crate::services::diarization::diarize_and_name_segments(
-                db_pool,
-                media,
-                &file_path,
-                &mut result.segments,
-            )
-            .await;
+            // Apply diarization + name speakers and extract embedded ID3/MP4 chapters while the
+            // audio file is still on disk. Both are best-effort and never fail transcription.
+            if let Ok(Some(diarize_resp)) = diarize_handle.await {
+                crate::services::diarization::apply_diarization(
+                    db_pool,
+                    media,
+                    diarize_resp,
+                    &mut result.segments,
+                )
+                .await;
+            }
             let found_embedded_chapters =
                 crate::services::chapters::extract_and_store_embedded(db_pool, media, &file_path).await;
             if is_temp {
@@ -742,6 +754,7 @@ pub async fn transcribe_episode(
             Ok(())
         }
         Err(e) => {
+            diarize_handle.abort();
             if is_temp {
                 let _ = std::fs::remove_file(&file_path); // best-effort cleanup
             } else if let Some((ep_id, uid)) = auto_created {
